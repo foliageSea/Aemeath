@@ -1,84 +1,26 @@
-# Voice implementation contract v1
+# 语音通信约定（v1）
 
-This document fixes the interfaces used by parallel implementation. Existing `/ws` telemetry remains independent; Go dials the ESP32 `/voice` endpoint.
+This document describes the device-mode protocol and runtime invariants. The Agent dials the ESP32 `/voice` endpoint; [telemetry and display control](display-protocol.md) use `/ws` independently. For setup and current configuration options, see the [voice user guide](voice-agent.md).
 
 ## Wire protocol
 
 - WebSocket text JSON, `v:1`, `type` discriminator. One owner per device; new owners receive `error` busy and close.
-- Device hello: `{v:1,type:"hello",epoch:42,sample_rate:16000,channels:1,encoding:"pcm_s16le",frame_samples:320,capabilities:["capture","playback","avatar"]}`. Epoch is a random nonzero uint32 per connection.
+- Device hello: `{v:1,type:"hello",epoch:42,sample_rate:16000,channels:1,encoding:"pcm_s16le",frame_samples:320,capabilities:["capture","playback","avatar","stream_playback"]}`. Epoch is a nonzero uint32 per connection; older v1 firmware may omit `stream_playback`.
 - Host responds `{v:1,type:"config",epoch:42,enabled:true,volume:70}`. Device captures ONLY after config enabled.
 - Binary frame header is 20 bytes: ASCII `AEAU` [0:4], version uint8=1 [4], kind uint8 [5] (1 microphone,2 playback), flags uint16 LE=0 [6:8], epoch uint32 LE [8:12], turn uint32 LE [12:16], seq uint32 LE [16:20], then PCM16LE mono. Mic always has turn=0 and continuously increasing seq per connection; playback seq restarts at0 each turn. 320 samples/640 bytes per normal frame; final playback frame may be shorter, must be even and <=640 bytes.
 - Host state `{v:1,type:"state",epoch,turn,state:"idle|wake|listening|recognizing|thinking|synthesizing|speaking|error",text?:"..."}`; `wake` causes immediate avatar entry/wave. Host sends `transcript` and `response` text messages with epoch/turn/text.
 - Wire `turn` identifies a capture/playback exchange and advances monotonically per connection. Segmented speech allocates a fresh wire turn for every clip (or an inter-clip wait) while desktop `State.Turn` counts logical user requests. Never reuse a device-closed wire turn. Credits/playing/played match only the current wire turn; a device cancel for any wire turn in the active logical request cancels the whole request. The next logical request starts beyond all prior wire turns.
 - Host playback_start `{v:1,type:"playback_start",epoch,turn,samples:N,volume:70}`.
-- Optional device capability `stream_playback` enables unknown totals: start includes explicit `samples:0,streaming:true`; all binary PCM retains the same wire turn and increasing sequence. A streaming end MUST include actual `samples:N` in 1..1920000 equal to received samples. Temporary underflow does not end the stream; only explicit end plus actual DMA drain produces played. Full frames remain 320 samples; the short final frame seals input. Streaming idle timeout is 30s versus fixed playback 5s. Fish selection requires this capability before any cloud work. Host PCM queue is at most 2s plus bounded result messages; credits/commands stay serviced while upstream audio waits. Device discards old playback, sets expected seq0, and responds `{v:1,type:"credit",epoch,turn,frames:32}`. Each consumed queued PCM frame replenishes one credit; host must never send without credits.
+- Optional device capability `stream_playback` enables unknown totals: start includes explicit `samples:0,streaming:true`; all binary PCM retains the same wire turn and increasing sequence. A streaming end MUST include actual `samples:N` in 1..1920000 equal to received samples. Temporary underflow does not end the stream; only explicit end plus actual DMA drain produces played. Full frames remain 320 samples; the short final frame seals input. Streaming idle timeout is 30s versus fixed playback 5s. Fish requires this capability before cloud work only when routing audio to the ESP32 speaker; local playback does not use it. Host PCM queue is at most 2s plus bounded result messages; credits/commands stay serviced while upstream audio waits. Device discards old playback, sets expected seq0, and responds `{v:1,type:"credit",epoch,turn,frames:32}`. Each consumed queued PCM frame replenishes one credit; host must never send without credits.
 - Device sends `{v:1,type:"playing",epoch,turn}` when first audio is actually rendered, and `{v:1,type:"played",epoch,turn}` only after end marker and all queued audio rendered.
 - Host playback_end `{v:1,type:"playback_end",epoch,turn}`; device compares total declared samples to received/played count.
 - Cancel in either direction `{v:1,type:"cancel",epoch,turn}` aborts current round and releases audio resources. Touch wake `{v:1,type:"wake",epoch}`; touch clear `{v:1,type:"clear",epoch}`; touch mute `{v:1,type:"mute",epoch,muted:true}`.
 - Error `{v:1,type:"error",epoch,turn,code:"...",message:"..."}`. Bad binary length, seq, epoch, queue overflow => terminate affected round, reject stale frames. The receiver cancels its local work and presents device-originated errors without echoing error/cancel/state back to the sender. Connection-setup failures may use `turn:0`; only `idle` and terminal `error` states may use zero, never active phases or playback. For older v1 firmware, the host sends connection-scope errors as `type:"error"` only (no `state:"error",turn:0`). An `audio_unavailable` device error clears desktop wake readiness even when the local models loaded successfully. Bounded RX and TX queues and send timeout; no audio/cloud work on HTTP/LVGL callback tasks.
 - Ping/pong/close handling and disconnect cleanup required. Mic sequence gap resets KWS/VAD and cancels recording. Only matching epoch/turn controls playback.
 
-## Go interfaces (owned by voice-runtime teammate)
+## Go runtime
 
-Package `aemeath/agent/internal/voice`.
-
-```go
-type Config struct {
- Enabled bool `json:"enabled"`
- LLMBaseURL string `json:"llmBaseURL"`
- LLMAPIKey string `json:"llmAPIKey"`
- LLMModel string `json:"llmModel"`
- LLMTools bool `json:"llmTools"`
- ContextWindowMode string `json:"contextWindowMode"` // auto (default) | manual; invalid values fail normalization
- ContextWindow int `json:"contextWindow"` // auto fallback / manual limit; 0 => 32768; allowed 8192..2097152
- HAMCPEnabled bool `json:"haMCPEnabled"`
- HAMCPURL string `json:"haMCPURL"`
- HAAccessToken string `json:"haAccessToken"`
- MiMoBaseURL string `json:"mimoBaseURL"`
- MiMoAPIKey string `json:"mimoAPIKey"`
- TTSProvider string `json:"ttsProvider"` // mimo (default) | fish
- FishBaseURL string `json:"fishBaseURL"`
- FishAPIKey string `json:"fishAPIKey"`
- FishModel string `json:"fishModel"`
- FishReferenceID string `json:"fishReferenceID"`
- FishReferenceText string `json:"fishReferenceText"`
- FishLatency string `json:"fishLatency"`
- ReferenceAudio string `json:"referenceAudio"`
- WakeModelDir string `json:"wakeModelDir"`
- WakePhrase string `json:"wakePhrase"` // empty defaults to 你好小爱; trimmed, 2–12 supported Han characters
- WakeThreshold float64 `json:"wakeThreshold"`
- Volume int `json:"volume"`
- Persona string `json:"persona"`
-}
-type State struct {
- Context brain.ContextStats `json:"context"`
- Connected bool `json:"connected"`
- WakeReady bool `json:"wakeReady"`
- Phase string `json:"phase"`
- Error string `json:"error"`
- Notice string `json:"notice,omitempty"`
- Transcript string `json:"transcript"`
- Response string `json:"response"`
- Turn uint32 `json:"turn"`
- ASRMillis int64 `json:"asrMillis"`
- AgentMillis int64 `json:"agentMillis"`
- TTSMillis int64 `json:"ttsMillis"`
- FirstAudioMillis int64 `json:"firstAudioMillis"`
- GeneratedSegments int `json:"generatedSegments"`
- PlayedSegments int `json:"playedSegments"`
-}
-type Command struct { Kind string; Text string } // wake,cancel,clear,preview,reference
-type Host interface {
- Metrics() string
- Quota() string
- SetPage(context.Context,string) error
- SetScreen(context.Context,bool,int) error
- LockComputer(context.Context) error
-}
-func NormalizeConfig(Config) (Config,error) // does not require keys/paths while Disabled; defaults only; no network
-func Run(ctx context.Context, address string, cfg Config, host Host, commands <-chan Command, emit func(State)) error
-func RunStandalone(ctx context.Context, cfg Config, host Host, commands <-chan Command, emit func(State)) error
-```
+The [voice config and runtime types](../agent/internal/voice/config.go) define the current `Config`, `State`, `Command` and `Host`. [Run](../agent/internal/voice/session.go) owns one device session; [RunStandalone](../agent/internal/voice/standalone.go) owns one local session. Use the [example JSON](../agent/voice.example.json) for CLI configuration.
 
 Run owns ONE connection; caller retries with bounded backoff and cancels/restarts on config/device changes. Emits snapshots containing no keys. Commands are nonblocking from desktop service; preview synthesizes Text (default short greeting), reference plays configured sample without cloud, clear drops history, wake manually starts a round. Empty/missing wake model gives explicit error; manual wake/reference/preview should remain available to diagnose, but never pretend offline wake is ready.
 
@@ -104,7 +46,7 @@ The desktop Agent connects directly to the official [Home Assistant MCP Server](
 
 The default `/api/mcp/assist` Device control endpoint uses HA Assist exposed entities. Users may instead supply the full `/api/mcp` endpoint or a custom tool-set URL; effective tools, entity access, and permissions then follow the HA server and token, with no claim that the Assist exposure list still restricts them. Authentication in this version is a manually supplied HA user long-lived access token sent only in the `Authorization: Bearer <token>` header; browser OAuth is not implemented. Persist these settings in the existing private settings file, mask the token with an eye toggle, and never send the token to the LLM or include it in URLs, tool results, state snapshots, or logs.
 
-The voice settings add a 智能家居 group with 启用 HA MCP, 服务地址, 长期访问令牌, and a test-connection/refresh-tool-list action. Setup order is: enable HA MCP and select exposed entities, copy the Device control URL, create a token in HA Profile, fill the desktop settings, test/refresh, save, and ask to open the living-room light or query its temperature. Testing discovers tools without executing device actions.
+The desktop settings have a 智能家居 tab with 启用 HA MCP, 服务地址, 长期访问令牌, and a test-connection/refresh-tool-list action. Setup order is: enable HA MCP and select exposed entities, copy the Device control URL, create a token in HA Profile, fill the desktop settings, test/refresh, save, and ask to open the living-room light or query its temperature. Testing discovers tools without executing device actions.
 
 Discover HA tools dynamically, prefix their model-facing names with `ha_`, and refresh `tools/list` on every conversation turn so additions and removals take effect. HA discovery failure/offline status must not block the six existing tools (`get_metrics`, `get_quota`, `set_page`, `set_screen`, `lock_computer`, `web_search`). A later turn or explicit test can reconnect. Discovery has an eight-second total budget and a tool call a twenty-second budget; parent cancellation or a shorter context deadline takes precedence. The client must not automatically replay a `tools/call` action, including after connection failures.
 
@@ -152,8 +94,10 @@ func (v *VAD) Close()
 ```
 Keyword timing may be exposed as an extra method for suffix capture; coordinate additions. No-cgo builds must compile, with clear unavailable error rather than fake detections.
 
-## Firmware UI interface (animation teammate)
+## Firmware UI and audio
 
-`ui/voice_page.h` exposes `voice_page_create(lv_obj_t *parent)`, `voice_page_update(const char *state,const char *text,uint32_t turn)`, `voice_page_level(float level)`, `voice_page_tick(void)`. Update is thread-safe snapshot only; actual LVGL mutations occur in tick under existing LVGL task/lock. `dashboard_show_page` accepts enum VOICE=2; add `dashboard_voice_begin()` and `dashboard_voice_finish()` for enter/restore, and `dashboard_voice_active()` query. UI calls transport functions `voice_request_wake()`, `voice_request_cancel()`, `voice_request_clear()`, `voice_request_mute(bool)` declared in `voice/voice.h` (firmware teammate owns).
+The active interfaces are defined in [voice_page.h](../firmware/main/ui/voice_page.h), [dashboard.h](../firmware/main/ui/dashboard.h), and [voice.h](../firmware/main/voice/voice.h). The firmware hands state and text to the voice page through snapshots; the display task applies them under the LVGL lock. A wake temporarily enters the voice page; manual navigation takes priority over automatic restoration.
 
-Firmware transport owns `voice/voice.h` and `voice_init()` startup (after dashboard exists). It forwards state/transcript/response to UI, invokes dashboard begin on wake/listening and finish on idle/cancel/disconnect. Speaking UI begins on first rendered sample, not host state. Listening uses the avatar and waveform as its ready indication, without a chime or microphone gate. Firmware continuously applies ESP-SR full-duplex AEC using the actual completed TX DMA PCM as reference, paired with timestamped RX DMA blocks through a fixed shared-clock frame offset. Native AEC frames are reblocked into 320-sample protocol frames; unsynchronized or dropped capture is an error, with no raw-audio fallback. Priority controls run before playback render handling; non-cancel text remains ordered relative to binary PCM. Playback startup flushes DMA asynchronously and issues initial credits only after PA enable succeeds. A valid priority cancel seals its wire turn even if its queued start has not run. During an active Agent turn, a keyword hit cancels the old turn and starts a fresh listening turn with at most two seconds of keyword-end suffix audio. Explicit cancel returns to idle; hold-to-record bypasses KWS/VAD. Screen temporary override may need display.c work; animation teammate owns ui/display.c+h. Preserve user manual navigation over automatic restore.
+The host plays a bundled wake cue for offline, touch and manual wake. The device remains in the wake presentation during the cue. After actual cue playback and the echo-tail interval, the host enters `listening`; audio before that point (including speech immediately after the wake word) is discarded. A new keyword hit during an active turn cancels the old turn and repeats the cue flow. Hold-to-record and text input skip the cue. For normal reply playback, speaking starts from actual audio output, not network arrival.
+
+Firmware applies ESP-SR full-duplex AEC using completed TX DMA PCM as reference, aligned with RX on the shared clock. Native AEC frames are reblocked into 320-sample protocol frames; capture failures do not fall back to untreated PCM. Priority controls run before playback render handling; other text remains ordered relative to binary PCM. Playback startup flushes DMA asynchronously and issues initial credits only after PA enable succeeds. A valid priority cancel seals its wire turn even if its queued start has not run.

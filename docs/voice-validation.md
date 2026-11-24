@@ -1,10 +1,10 @@
 # 语音功能验证记录
 
-本次验证环境：macOS ARM64、Go 模块声明版本 1.27.3、ESP-IDF 6.0.2、LVGL 9.6.0~1、esp_codec_dev 1.6.2、sherpa-onnx Go/native 2.0.1。验证日期：2026-11-09。
+本文保留 2026 年 11 月各阶段的历史验证结果。基础环境为 macOS ARM64、Go 模块声明版本 1.27.3、ESP-IDF 6.0.2、LVGL 9.6.0~1、esp_codec_dev 1.6.2、sherpa-onnx Go/native 2.0.1。下文的本地日志和构建产物路径仅用于追溯原记录，不随仓库分发。使用方法见[语音助手手册](voice-agent.md)。
 
 ## I²S DMA 内存不足导致设备无法采音（2026-11-17）
 
-- 连接实板串口后确认根因：`i2s_alloc_dma_desc: allocate DMA buffer failed` → `i2s_channel_init_std_mode` → `audio init: ESP_ERR_NO_MEM`，发生在 codec 初始化之前，不是唤醒模型或 ASR 识别失败。原始记录见 [初始化失败串口日志](../firmware/build/voice-init-diagnostic.log)。
+- 连接实板串口后确认根因：`i2s_alloc_dma_desc: allocate DMA buffer failed` → `i2s_channel_init_std_mode` → `audio init: ESP_ERR_NO_MEM`，发生在 codec 初始化之前，不是唤醒模型或 ASR 识别失败。原始记录见 初始化失败串口日志（`firmware/build/voice-init-diagnostic.log`）。
 - ESP32-S3 双工 I²S 需要内部 DMA 内存：每方向 4 × 320 × 2 声道 × 2 字节，即双向 PCM 缓冲共 10,240 字节，另有描述符及驱动分配；PSRAM 空闲不能替代内部 DMA 内存。原 48 KiB 内部预留还与 FreeRTOS 等内部专用分配共享，两个 voice 任务栈就占用 20 KiB。
 - `sdkconfig.defaults` 与本地实际构建配置均将内部预留提高到 128 KiB，普通 malloc 内部优先阈值从 4096 降到 1024 字节，让 UI/网络普通分配更早使用 PSRAM。保留 16 kHz／320 样本／4 DMA 块及 AEC，不削减音频协议或把 DMA 缓冲搬到 PSRAM。
 - 实测仅增大预留池仍不够：96 KiB 初始化后 DMA 空闲仅 803 字节，128 KiB 也仅 1367 字节，表明内部专用分配占主导。进一步将仅做 PCM/AEC 和同步入发送队列的 `voice_mic` 12 KiB CPU 工作栈通过 IDF `xTaskCreateWithCaps` 显式放在 PSRAM；任务 TCB、I²S DMA／描述符和 ISR 状态仍在内部 RAM，栈大小不缩减，保留不执行 flash/NVS 的边界；未来若添加该永久任务的删除路径必须使用 `vTaskDeleteWithCaps`。默认配置显式启用 `FREERTOS_TASK_CREATE_ALLOW_EXT_MEM`，主机会话测试断言 capture 栈能力和大小。
@@ -12,7 +12,7 @@
 - 新增 TX 和 RX DMA 初始化内存失败注入，各连续失败三次后成功重试，检查所有队列、AEC、codec、I²S 及陈旧 DMA 状态清理，且失败期间不配置 codec、不启用通道，重试后实际驱动播放回调。音频和 voice/WebSocket 主机 ASan/UBSan 测试以及 ESP-IDF 6.0.2 构建通过。
 
 - 经用户明确授权，最终仅向同一 ESP32-S3（MAC `E8:F6:0A:A5:B7:54`）应用偏移 `0x10000` 写入 5,446,480 字节，esptool 哈希校验通过；未写 bootloader、分区表、NVS 或背景分区。尝试读取原应用备份时多次出现串口 packet header 错误，未获得完整备份；随后的应用写入与哈希校验均成功。
-- 最终实板日志确认：新构建启动、96/128 KiB 对照后采用 128 KiB 预留与 PSRAM capture 栈；音频初始化后内部空闲 17,327 字节、DMA 空闲 13,599 字节、DMA 最大连续块 13,312 字节，随后 `capture streaming: 16000 Hz mono, 320 samples/frame`；观察到一次连接关闭后自动重连，新 epoch 再次开始采音，45 秒串口观察未出现 `audio init`／`capture/AEC failed`、内存不足或 panic。Wi-Fi、5% 背光和背景 revision 9 均恢复。记录见 [最终烧录后串口日志](../firmware/build/voice-dma-psram-stack-post-flash.log)。
+- 最终实板日志确认：新构建启动、96/128 KiB 对照后采用 128 KiB 预留与 PSRAM capture 栈；音频初始化后内部空闲 17,327 字节、DMA 空闲 13,599 字节、DMA 最大连续块 13,312 字节，随后 `capture streaming: 16000 Hz mono, 320 samples/frame`；观察到一次连接关闭后自动重连，新 epoch 再次开始采音，45 秒串口观察未出现 `audio init`／`capture/AEC failed`、内存不足或 panic。Wi-Fi、5% 背光和背景 revision 9 均恢复。记录见 最终烧录后串口日志（`firmware/build/voice-dma-psram-stack-post-flash.log`）。
 - 本次实机确认的是 codec／I²S／AEC 初始化、真实麦克风帧入队及重连恢复；未主动调用付费 ASR/LLM/TTS，没有声称真人唤醒成功率、扬声器音质或长时间压力测试完成。
 
 ## 设备初始化错误被状态错误覆盖（2026-11-17）
@@ -59,7 +59,7 @@
 - 静态排查确认：固件每次进入 `listening` 会播放 200ms 提示音，并在等待 DMA、提示音播放及 150ms 回声尾部期间把麦克风 PCM 置零。正常路径静音窗口约半秒，能直接抹掉唤醒后连说的问题开头；传输序号仍连续，电脑端不会报 `mic_gap`。
 - 移除聆听提示音、对应的麦克风静音门控及已无调用的提示音实现，保留角色动画与聆听波形作为就绪反馈。主动静音和正常回复播放继续沿用原流程。修复覆盖首次聆听和仅唤醒词后的重听。
 - ESP-IDF 固件构建、Go `go test -mod=readonly ./internal/voice` 及 C 播放协议 ASan/UBSan 回归通过。用户授权后，首次烧录在约 80% 时 USB 断连，随后目标串口无法枚举；电脑重启后恢复同一 ESP32-S3（MAC E8:F6:0A:A5:B7:54）。使用 115200 参数重新构建并烧录，5,757,968 字节 app 完整写入并通过哈希校验，命令退出码 0；未擦除或写入 NVS。
-- 烧录后启动日志确认运行新构建（ELF SHA256 前缀 `5f80b7b69`），PSRAM 自检通过，原 Wi-Fi 和 6% 背光设置恢复，获得原 IP `192.168.31.207`，`/voice` 注册成功，HTTP 根页面返回 200。日志见 [烧录后串口记录](../firmware/build/audio-capture-fix-post-flash.log)。尚未用真人麦克风或真实云端 ASR 验证丢字改善；电脑端无需更新。
+- 烧录后启动日志确认运行新构建（ELF SHA256 前缀 `5f80b7b69`），PSRAM 自检通过，原 Wi-Fi 和 6% 背光设置恢复，获得原 IP `192.168.31.207`，`/voice` 注册成功，HTTP 根页面返回 200。日志见 烧录后串口记录（`firmware/build/audio-capture-fix-post-flash.log`）。尚未用真人麦克风或真实云端 ASR 验证丢字改善；电脑端无需更新。
 - 建议实机对照：唤醒词后无停顿连说问题、触摸唤醒后立即说话、仅唤醒词后继续提问，各重复数次比较句首是否完整。句内超过 800ms 的 VAD 非语音仍会触发既有结束条件；若缺的是句尾或句中，需要结合具体缺字位置进一步定位，不能以本次修复替代验证。
 
 ## 已通过
@@ -80,8 +80,8 @@
 | Windows 兼容 | amd64 与 arm64 的无 cgo 监控/CLI 交叉编译通过；Windows 原生语音安装包与硬件运行未验证 |
 | 动画资源 | 9 动作、57 帧均保留，2,334,720 字节 I8 资源逐字节可重复生成；透明边缘检查通过；中文字体 7,541 字符可重复生成 |
 | LVGL 真实渲染 | 主机实际 LVGL 软件渲染通过像素断言，能看到中文与人物；测挥手覆盖快到来的聆听状态、失败逐帧后停最后帧、听/说波形、静音重连重置、控件、UTF-8、3 秒恢复、手动切页优先、tick 溢出 |
-| 固件构建 | `idf.py build` 通过，产出 [aemeath.bin](../firmware/build/aemeath.bin)，尺寸 0x57da90（5,757,584）字节，6 MiB 应用分区还剩约 8% |
-| macOS 分发 | ARM64 应用与 [DMG](../agent/build/voice-fix/darwin-arm64/aemeath-0.1.0-arm64.dmg) 构建通过；sherpa/ONNX dylib 已随包分发，相对 rpath、依赖路径与 `codesign --verify --deep --strict` 校验通过 |
+| 固件构建 | `idf.py build` 通过，产出 `firmware/build/aemeath.bin`，尺寸 0x57da90（5,757,584）字节，6 MiB 应用分区还剩约 8% |
+| macOS 分发 | ARM64 应用与 DMG（`agent/build/voice-fix/darwin-arm64/aemeath-0.1.0-arm64.dmg`） 构建通过；sherpa/ONNX dylib 已随包分发，相对 rpath、依赖路径与 `codesign --verify --deep --strict` 校验通过 |
 
 上述“20 轮”是 C 协议模拟，不是 20 轮真实云端+开发板对话。
 
@@ -89,7 +89,7 @@
 
 - 目标经 esptool 确认：ESP32-S3 revision v0.2，16 MB Flash、8 MB PSRAM；USB JTAG 串口 `/dev/cu.usbmodem11101`。
 - 执行 `idf.py -p /dev/cu.usbmodem11101 build flash`，仅写入 bootloader、分区表和 app，未整片擦除，也未写入 NVS。最终 app 5,355,520 字节写入并通过 esptool 哈希校验。
-- 第一次实板启动发现网络发送队列约 50 KiB 被 FreeRTOS 默认队列分配到紧缺内部 RAM，触发 `ESP_ERR_NO_MEM` 和重启。已改为显式 PSRAM 分配并匹配释放；可选语音服务的注册失败不再中止监控/配网 HTTP 服务。修复版已重新烧录。随后现有电脑端自动连接，暴露出 41,728 字节 PCM 暂存队列挤占 I²S DMA 内存；已同样将非 DMA 暂存队列迁入 PSRAM，真正的 DMA 缓冲/描述符继续使用内部 RAM。代码强制要求非 IRAM-safe 的 I²S ISR（cache 不可用时屏蔽中断），不允许误启用 cache-off 中断配置。最终启动记录见 [串口日志](../firmware/build/post-flash-final.log)，ELF SHA256 前缀 `a522ce1c8`。
+- 第一次实板启动发现网络发送队列约 50 KiB 被 FreeRTOS 默认队列分配到紧缺内部 RAM，触发 `ESP_ERR_NO_MEM` 和重启。已改为显式 PSRAM 分配并匹配释放；可选语音服务的注册失败不再中止监控/配网 HTTP 服务。修复版已重新烧录。随后现有电脑端自动连接，暴露出 41,728 字节 PCM 暂存队列挤占 I²S DMA 内存；已同样将非 DMA 暂存队列迁入 PSRAM，真正的 DMA 缓冲/描述符继续使用内部 RAM。代码强制要求非 IRAM-safe 的 I²S ISR（cache 不可用时屏蔽中断），不允许误启用 cache-off 中断配置。最终启动记录见 串口日志（`firmware/build/post-flash-final.log`），ELF SHA256 前缀 `a522ce1c8`。
 - 最终固件已正常启动：PSRAM 自检通过，原 Wi-Fi 与 6% 背光设置保留，获得 IP `192.168.31.207`；监控代理自动重连并恢复 3 个额度账户。HTTP 根页面返回 200。
 - 已见 ES8311/ES7210、MIC1/2 和 16k 双向 I²S 成功初始化；初始化后内部 RAM 空闲 43,367 字节，PSRAM 空闲 2,030,508 字节。短时启动观察未见 panic/循环重启；这仍不是连续 20 轮或音质验收。
 
@@ -100,9 +100,9 @@
 - 已生成的回复可点“重试回复语音”单独重试 TTS，不重跑 Agent/设备工具；再次失败后文字仍保留。不会自动重发传输结果不确定的付费 POST。
 - 全量 Go 测试与 vet 通过；voice/voiceapi 竞态测试覆盖响应体超时、调用方取消、截断、隐私错误、单次关闭和不重放请求。MiMo 适配器另有 9 个聚焦用例，独立执行 `go test -mod=readonly -count=5 ./internal/voiceapi`、`go test -mod=readonly -race ./internal/voiceapi` 与 vet 均通过；慢响应测试实际完成延后返回的 WAV→PCM 传输。桌面 UI 回归验证重试命令只发送现有文字；真实会话测试确认 TTS 拥有完整 180 秒预算且失败耗时保留。
 - 当前 LVGL 9.6 的压缩字形 RLE 游标位于全局上下文，双绘制线程会竞争。中文改为未压缩 4bpp 位图，并启用 `CONFIG_LV_FONT_FMT_TXT_LARGE=y` 防止超过 1 MiB 后字形索引截断；保持双绘制线程与现有刷新率。字形 bitmap 增加 335,222 字节；相同字幕/状态不再重复重设标签、分配内存与布局，长字幕按原文比较以兼容省略号处理。固件重新编译和烧录通过哈希校验。
-- 单绘制线程及双 pthread 绘制线程下的界面回归均通过；额外 4 线程连续 120,000 次字形解码与串行基准 hash 一致，覆盖超过 1 MiB 的高索引字符，重复 100 次相同长字幕不触发标签写入；[CTest 记录](../firmware/build-avatar-host/font-stability/Testing/Temporary/LastTest.log)可查。
+- 单绘制线程及双 pthread 绘制线程下的界面回归均通过；额外 4 线程连续 120,000 次字形解码与串行基准 hash 一致，覆盖超过 1 MiB 的高索引字符，重复 100 次相同长字幕不触发标签写入；CTest 记录（`firmware/build-avatar-host/font-stability/Testing/Temporary/LastTest.log`）可查。
 - 修复版 ARM64 桌面应用已构建、验证动态库/签名并替换当前安装版本；用户设置与密钥保留，不随安装包打包。原应用备份在忽略的构建输出目录。
-- 实板直接发送本地参考音频完成 3 轮，每轮 32,000 采样（100 帧、约 2 秒），均获得实际 `playing` 和完整 `played` 回执，持续时间约 2.16–2.20 秒；字幕在音频和角色动画运行时持续更新。最终三轮[输出记录](../agent/build/voice-smoke/result.log)和[设备日志](../firmware/build/voice-fix-final.log)可查，验证程序退出码为 0，之后桌面监控代理已重新连接。最终音频初始化后内部 RAM 空闲 42,439 字节、PSRAM 空闲 1,628,620 字节，观察未见 panic 或循环重启。验证后 HTTP 仍返回 200。工具最初因默认参考路径为空未执行播放，已修正；也已按 IDF 直接关闭 socket 的语义处理关闭阶段 EOF。此次没有调用付费云端 API，也没有拍摄 LCD 来判定所有“波动”现象是否消失。
+- 实板直接发送本地参考音频完成 3 轮，每轮 32,000 采样（100 帧、约 2 秒），均获得实际 `playing` 和完整 `played` 回执，持续时间约 2.16–2.20 秒；字幕在音频和角色动画运行时持续更新。最终三轮输出记录（`agent/build/voice-smoke/result.log`）和设备日志（`firmware/build/voice-fix-final.log`）可查，验证程序退出码为 0，之后桌面监控代理已重新连接。最终音频初始化后内部 RAM 空闲 42,439 字节、PSRAM 空闲 1,628,620 字节，观察未见 panic 或循环重启。验证后 HTTP 仍返回 200。工具最初因默认参考路径为空未执行播放，已修正；也已按 IDF 直接关闭 socket 的语义处理关闭阶段 EOF。此次没有调用付费云端 API，也没有拍摄 LCD 来判定所有“波动”现象是否消失。
 
 ## 仅唤醒词被报为空语音的修复（2026-11-09）
 
@@ -144,7 +144,7 @@
 
 ## 视觉结果
 
-[角色状态总览](../firmware/build-avatar-host/avatar-lvgl-preview.png) 来自主机实际 LVGL 快照（每个状态原生 480×480），不是物理 LCD 拍摄。生成方法见 [主机验证说明](../firmware/tools/avatar_tests/README.md)。
+角色状态总览（`firmware/build-avatar-host/avatar-lvgl-preview.png`） 来自主机实际 LVGL 快照（每个状态原生 480×480），不是物理 LCD 拍摄。生成方法见 [主机验证说明](../firmware/tools/avatar_tests/README.md)。
 
 ## 尚需真实环境验收
 
@@ -175,6 +175,7 @@ AEMEATH_WAKE_POSITIVE_WAV=/absolute/target.wav AEMEATH_WAKE_NEGATIVE_WAV=/absolu
   go test ./internal/wake -run TestNativeWakePhrase -v
 
 # C 播放协议（在 firmware 目录）
+mkdir -p build
 clang -Wall -Wextra -Werror -fsanitize=address,undefined -I main/voice \
   tests/voice_protocol_test.c main/voice/protocol.c -o build/voice_protocol_tests
 ./build/voice_protocol_tests
